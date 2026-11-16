@@ -2,9 +2,11 @@
 # ============================================================
 # 每日自动构建本地 Docker 镜像（docs/DOCKER_GUIDE.md 方式 A）
 #
-# 只在 npm 上 @qingchencloud/openclaw-zh 的发行版本变化时才重建，
-# 也就是上游 OpenClaw 有更新并且汉化项目已发布新镜像时才会动作。
-# 构建完成后把镜像 docker save 到 docker-image/ 下。
+# 只在有新版本时才重建。源码模式（BUILD_MODE=source）的同步顺序：
+#   步骤1  先同步上游汉化仓库（ZH_REMOTE）的最新 -zh 标签，以其版本为准；
+#   步骤2  再由该中文版本倒推 openclaw 源码标签（剔掉 -zh.N 后缀）并检出。
+#         例：v2026.11.3-zh.1 → openclaw 源码 v2026.11.3
+# npm 模式仍按 npm dist-tag 判断。
 #
 # 可覆盖项：
 #   NPM_REGISTRY          npm registry（默认 https://registry.npmjs.org）
@@ -15,6 +17,10 @@
 #   SKIP_SMOKE=1          跳过 smoke 验证（本机没有 node 时会自动跳过）
 #   KEEP_IMAGES           保留最近几个 tar（默认 3，0 表示不清理）
 #   BUILD_MODE            npm（默认，从 npm 包构建）或 source（从 openclaw/ 源码构建，Node 26）
+#   ZH_REMOTE             汉化上游 remote 名（默认 upstream）
+#   OPENCLAW_REMOTE       openclaw 源码 remote 名（默认 origin）
+#   ZH_CHECKOUT=0         只读中文标签、不动汉化工作区（默认 1＝检出该标签）
+#   DRY_RUN=1             只解析版本并打印将构建什么，不动 git、不构建
 # ============================================================
 set -euo pipefail
 
@@ -29,6 +35,12 @@ STATE_FILE="$OUT_DIR/.built-version"
 KEEP_IMAGES="${KEEP_IMAGES:-3}"
 NPM_MIRROR="${NPM_MIRROR:-}"
 APT_MIRROR="${APT_MIRROR:-}"
+ZH_REMOTE="${ZH_REMOTE:-upstream}"
+OPENCLAW_REMOTE="${OPENCLAW_REMOTE:-origin}"
+ZH_CHECKOUT="${ZH_CHECKOUT:-1}"
+DRY_RUN="${DRY_RUN:-0}"
+ZH_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+-zh\.[0-9]+$'
+SRC_CLONE="$REPO_ROOT/openclaw"
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 
@@ -98,14 +110,86 @@ prune_old_archives() {
 # 说明：元数据必须在 apply 之前重新生成，否则 apply 内的旧逻辑会把
 #       渠道默认配置回退成英文。
 # ------------------------------------------------------------------
+# ------------------------------------------------------------------
+# 步骤1：同步上游中文版本。取汉化上游（ZH_REMOTE）最新的 *-zh.* 标签，
+# 默认把汉化工作区检出到该标签（ZH_CHECKOUT=0 则只取标签不动工作区）。
+# 结果写进全局 ZH_TAG / ZH_VERSION。
+# 注意：本文件内所有逻辑都在函数里，只有末尾一行 main 调用，因此函数
+#       定义在 checkout 改写本文件前已全部解析完毕，不会被截断执行。
+# ------------------------------------------------------------------
+latest_zh_tag() {
+  git -C "$REPO_ROOT" for-each-ref --format='%(refname:short)' 'refs/tags/*-zh*';
+}
+
+sync_zh_repo() {
+  git -C "$REPO_ROOT" remote get-url "$ZH_REMOTE" >/dev/null 2>&1 || {
+    log "步骤1失败：本仓库没有 remote '$ZH_REMOTE'（汉化上游）；现有：$(git -C "$REPO_ROOT" remote | tr '\n' ' ')"
+    return 1
+  }
+  log "步骤1 拉取汉化上游标签：$ZH_REMOTE"
+  git -C "$REPO_ROOT" fetch --tags --force "$ZH_REMOTE" || { log "步骤1失败：$ZH_REMOTE fetch 失败（网络/代理？）"; return 1; }
+
+  ZH_TAG="$(latest_zh_tag | grep -E "$ZH_TAG_RE" | sort -uV | tail -1 || true)"
+  [ -n "${ZH_TAG:-}" ] || { log "步骤1失败：$ZH_REMOTE 上没有任何符合 $ZH_TAG_RE 的标签"; return 1; }
+  ZH_VERSION="${ZH_TAG#v}"
+  log "步骤1 最新中文版本：$ZH_TAG（上一个：$(latest_zh_tag | grep -E "$ZH_TAG_RE" | sort -uV | tail -2 | head -1 || echo 无)）"
+
+  if [ "$DRY_RUN" = "1" ] || [ "$ZH_CHECKOUT" != "1" ]; then
+    log "步骤1 按配置不检出工作区（DRY_RUN=$DRY_RUN ZH_CHECKOUT=$ZH_CHECKOUT）"
+    return 0
+  fi
+  if [ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no)" ]; then
+    log "步骤1 汉化工作区有未提交改动：保留现状，仅用标签 $ZH_TAG 决定源码版本（先提交或 stash 才会同步工作区）"
+    return 0
+  fi
+  if [ "$(git -C "$REPO_ROOT" describe --tags --exact-match HEAD 2>/dev/null || true)" = "$ZH_TAG" ]; then
+    log "步骤1 汉化工作区已在 $ZH_TAG"
+    return 0
+  fi
+  branch="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD)"
+  if git -C "$REPO_ROOT" merge-base --is-ancestor "$ZH_TAG" HEAD; then
+    log "步骤1 当前分支 $branch 已包含 $ZH_TAG，无需同步"
+    return 0
+  fi
+  # 不能直接 checkout 标签：那样会进入 detached HEAD，丢掉本仓自有提交。
+  # 先干跑合并，干净才合并进当前分支；有冲突就只报告，不改动工作区。
+  conflicts="$(git -C "$REPO_ROOT" merge-tree --name-only "$branch" "$ZH_TAG" 2>/dev/null | sed -n '2,$p' || true)"
+  if [ -n "$conflicts" ]; then
+    log "步骤1 跳过工作区同步：合并 $ZH_TAG 到 $branch 会冲突于 $(printf '%s' "$conflicts" | tr '\n' ' ')（领先 $(git -C "$REPO_ROOT" rev-list --count "$ZH_TAG"..HEAD) / 落后 $(git -C "$REPO_ROOT" rev-list --count HEAD.."$ZH_TAG") 提交）。已仅用该标签确定源码版本。"
+    return 0
+  fi
+  log "步骤1 合并汉化标签 $ZH_TAG 进分支 $branch（领先 $(git -C "$REPO_ROOT" rev-list --count "$ZH_TAG"..HEAD) 落后 $(git -C "$REPO_ROOT" rev-list --count HEAD.."$ZH_TAG")）"
+  git -C "$REPO_ROOT" merge --no-edit -q "$ZH_TAG" || { log "步骤1失败：合并 $ZH_TAG 失败，工作区未变"; return 1; }
+  log "步骤1 汉化工作区已同步到 $(git -C "$REPO_ROOT" describe --tags)"
+}
+
+# 步骤2：由中文版本倒推 openclaw 源码标签，并确认它存在。
+openclaw_tag_of() { printf 'v%s' "${1%%-zh*}"; }
+
+sync_openclaw_src() {
+  local zhv="$1" tag
+  tag="$(openclaw_tag_of "$zhv")"
+  OPENCLAW_TAG="$tag"
+  [ -d "$SRC_CLONE/.git" ] || { log "步骤2失败：$SRC_CLONE 不是 git 仓库"; return 1; }
+  log "步骤2 中文版本 $zhv → 对应 openclaw 源码 $tag"
+  if ! git -C "$SRC_CLONE" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
+    log "步骤2 fetch $OPENCLAW_REMOTE 标签"
+    git -C "$SRC_CLONE" fetch --tags --force "$OPENCLAW_REMOTE" || { log "步骤2失败：fetch 失败"; return 1; }
+  fi
+  git -C "$SRC_CLONE" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || {
+    log "步骤2失败：openclaw 源码里没有标签 $tag（最近可用：$(git -C "$SRC_CLONE" tag --list 'v2026.11*' | sort -uV | tail -4 | tr '\n' ' ')）"
+    return 1
+  }
+  [ "$DRY_RUN" = "1" ] && { log "步骤2 [DRY-RUN] 将检出 $tag（工作区改动会被 reset 覆盖）"; return 0; }
+  # 工作区里是上一轮 apply 过的汉化补丁，重新同步必须先丢掉
+  dirty=$(git -C "$SRC_CLONE" status --porcelain --untracked-files=no | wc -l)
+  [ "$dirty" -gt 0 ] && log "步骤2 源码工作区有 $dirty 个已改文件（上次汉化残留），checkout 会覆盖"
+  git -C "$SRC_CLONE" checkout -f -q "$tag" || { log "步骤2失败：检出 $tag 失败"; return 1; }
+  log "步骤2 源码已对齐 $(git -C "$SRC_CLONE" describe --tags)"
+}
+
 build_from_source() {
-  local version="$1" tag="v$1"
-  [ -d "$REPO_ROOT/openclaw/.git" ] || { log "openclaw/ 不是 git 仓库，无法源码构建"; return 1; }
-
-  log "同步源码到 $tag"
-  git -C "$REPO_ROOT/openclaw" fetch --tags --force origin || { log "fetch 失败"; return 1; }
-  git -C "$REPO_ROOT/openclaw" checkout -f "$tag" || { log "检出 $tag 失败（tag 不存在？）"; return 1; }
-
+  local version="$1" tag="$OPENCLAW_TAG"
   log "重新生成 bundled channel config 元数据"
   ( cd "$REPO_ROOT/openclaw" && node --import tsx scripts/generate-bundled-channel-config-metadata.ts ) \
     || { log "元数据生成失败"; return 1; }
@@ -121,7 +205,30 @@ build_from_source() {
   log "完成（源码模式）：$version"
 }
 
-main() {
+# ------------------------------------------------------------------
+# 源码模式主流程：先中文版本，再对应源码版本
+# ------------------------------------------------------------------
+source_flow() {
+  local current
+  sync_zh_repo || return 1
+  sync_openclaw_src "$ZH_VERSION" || return 1
+
+  mkdir -p "$OUT_DIR" "$CTX_DIR"
+  current="$(cat "$STATE_FILE" 2>/dev/null || echo '')"
+  if [ "$current" = "$ZH_VERSION" ] && [ -f "$OUT_DIR/openclaw-zh-$ZH_VERSION.tar.gz" ]; then
+    log "上游无更新（$ZH_VERSION 已构建），跳过"
+    return 0
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    log "[DRY-RUN] 将构建 openclaw-zh:$ZH_VERSION（源码 $OPENCLAW_TAG，当前已构建=${current:-无}）"
+    return 0
+  fi
+  log "检测到新版本 ${current:-无} -> $ZH_VERSION，开始源码构建"
+  build_from_source "$ZH_VERSION" || return 1
+  prune_old_archives
+}
+
+npm_flow() {
   local version current
   version="$(latest_version || true)"
   if [ -z "$version" ]; then
@@ -137,12 +244,6 @@ main() {
   fi
 
   log "检测到新版本 $current -> $version，开始构建"
-
-  if [ "${BUILD_MODE:-npm}" = "source" ]; then
-    build_from_source "$version"
-    prune_old_archives
-    return 0
-  fi
 
   download_tarball "$version" "$CTX_DIR/openclaw-runtime.tgz"
 
@@ -180,6 +281,14 @@ main() {
   printf '%s\n' "$version" > "$STATE_FILE"
   prune_old_archives
   log "完成：$version（$(du -h "$OUT_DIR/openclaw-zh-$version.tar.gz" | cut -f1)）"
+}
+
+main() {
+  if [ "${BUILD_MODE:-npm}" = "source" ]; then
+    source_flow
+  else
+    npm_flow
+  fi
 }
 
 main "$@"
