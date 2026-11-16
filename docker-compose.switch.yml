@@ -1,0 +1,25 @@
+# ============================================================
+# 切换用 override：让容器直接复用宿主机现有 ~/.openclaw
+# （= 现在这套飞书/模型/凭据/会话状态原样跑在容器里，不做二次配置）
+#
+# 只有显式带 -f 时才生效；单独 `docker compose up -d` 不会读到它，
+# 所以「保持现有服务状态」不受影响。
+#
+#   docker compose -f docker-compose.yml -f docker-compose.switch.yml up -d
+#
+# 前置：宿主机 18789 必须空闲（先停 openclaw-gateway.service）。
+# 详见 scripts/docker-switch-gateway.sh 与运维手册。
+# ============================================================
+
+services:
+  openclaw:
+    # 与宿主机同一份配置/状态：UID 1000 == shuias，容器内 node 用户也是 1000
+    volumes:
+      - /home/shuias/.openclaw:/home/node/.openclaw
+    # 容器里 127.0.0.1 不等于宿主机；openclaw.json 里 models.providers.new-api.baseUrl
+    # 必须写成 http://host.docker.internal:3110/v1，否则新-api 通道全断
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - OPENCLAW_GATEWAY_TOKEN=${OPENCLAW_GATEWAY_TOKEN:?Set OPENCLAW_GATEWAY_TOKEN in .env}
+    restart: unless-stopped
