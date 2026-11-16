@@ -32,6 +32,16 @@ print(hashlib.sha256((tok[:1]+want[:1])[0]).hexdigest()[:12]==hashlib.sha256((wa
   port_free && log "6) 端口检查：空闲，可以切换" || log "6) 端口检查：被占用；up 会先停 $UNIT"
 }
 
+restore_baseurl(){
+  python3 - "$CFG" "http://127.0.0.1:3110/v1" <<'PY'
+import json,sys
+cfg,want=sys.argv[1],sys.argv[2]
+d=json.load(open(cfg))
+p=d.get('models',{}).get('providers',{}).get('new-api')
+if p: p['baseUrl']=want; json.dump(d,open(cfg,'w'),indent=2,ensure_ascii=False); print('baseUrl ->',want)
+PY
+}
+
 rewrite_baseurl(){
   local want="$1"
   [ -f "$CFG" ] || { log "找不到 $CFG"; return 1; }
@@ -55,8 +65,21 @@ up(){
   rewrite_baseurl "http://host.docker.internal:3110/v1"
   log "compose up -d（override: docker-compose.switch.yml）"
   ( cd "$REPO" && docker compose -f "$MAIN" -f "$SW" up -d ) || { log "up 失败；回滚: systemctl --user start $UNIT"; return 1; }
-  for i in $(seq 1 12); do sleep 5; curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && { log "健康检查通过（${i}x5s）"; break; }; done
-  curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 || log "警告：healthz 仍不通，看: docker compose logs --tail=80 openclaw"
+  local healthy=0; cd "$REPO"
+  for i in $(seq 1 18); do sleep 5; curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && { healthy=1; log "健康检查通过（$((i*5))s）"; break; }; done
+  if [ "$healthy" != "1" ]; then
+    log "healthz 90s 内未就绪 → 自动回滚到本地网关"
+    docker compose -f "$MAIN" -f "$SW" logs --tail=40 openclaw 2>&1 | tail -20
+    ( cd "$REPO" && docker compose -f "$MAIN" -f "$SW" down ) 2>&1 | tail -2
+    restore_baseurl
+    systemctl --user start "$UNIT"
+    sleep 8
+    curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && log "回滚完成：本地网关已恢复" || log "严重：回滚后 healthz 仍不通，需人工看 journalctl --user -u $UNIT"
+    return 1
+  fi
+  printf '%s\n' "$(cat "$REPO/docker-image/.built-version" 2>/dev/null || true)" > "$REPO/docker-image/.deployed-version"
+  systemctl --user disable "$UNIT" 2>/dev/null
+  log "已 disable $UNIT（开机不再抢 $PORT；重新启用: systemctl --user enable --now $UNIT）"
   docker ps --filter publish=$PORT --format 'container {{.Names}} {{.Image}} {{.Status}}'
   log "完成。回滚: bash scripts/docker-switch-gateway.sh back"
 }

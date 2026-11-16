@@ -188,7 +188,27 @@ sync_openclaw_src() {
   [ "$dirty" -gt 0 ] && log "步骤2 源码工作区有 $dirty 个已改文件（上次汉化残留），checkout 会覆盖"
   git -C "$SRC_CLONE" checkout -f -q "$tag" || { log "步骤2失败：检出 $tag 失败"; return 1; }
   log "步骤2 源码已对齐 $(git -C "$SRC_CLONE" describe --tags)"
-  coverage_gate "$tag"
+  coverage_gate "$tag" && sync_src_deps
+}
+
+# 依赖同步：源码标签换了，node_modules 就是上一版的（2026.11.3 新增
+# @openclaw/proc-safe 时元数据生成直接 MODULE_NOT_FOUND）。
+# 按 lockfile 哈判是否需要重装，Node 26 不带 pnpm/corepack，
+# 所以用 npx 拉 openclaw/package.json 里声明的 packageManager 版本。
+sync_src_deps() {
+  local lock="$SRC_CLONE/pnpm-lock.yaml" marker="$SRC_CLONE/.deps-lock-sha" want have pm
+  [ -f "$lock" ] || { log "依赖同步跳过：没有 pnpm-lock.yaml"; return 0; }
+  want="$(sha256sum "$lock" | cut -c1-32)"
+  have="$(cat "$marker" 2>/dev/null || echo '')"
+  if [ "$want" = "$have" ]; then log "依赖同步：lockfile 未变，跳过"; return 0; fi
+  pm="$(node -p "require('$SRC_CLONE/package.json').packageManager.split('+')[0]" 2>/dev/null || echo pnpm@12.15.0)"
+  [ "$DRY_RUN" = "1" ] && { log "依赖同步 [DRY-RUN] 将执行 $pm install --frozen-lockfile"; return 0; }
+  log "依赖同步：lockfile 已变，执行 npx -y $pm install --frozen-lockfile"
+  ( cd "$SRC_CLONE" && npx -y "$pm" install --frozen-lockfile ) > "$OUT_DIR/deps-install.log" 2>&1 || {
+    log "依赖同步失败（详见 $OUT_DIR/deps-install.log）"; return 1
+  }
+  printf '%s\n' "$want" > "$marker"
+  log "依赖同步完成"
 }
 
 # 汉化覆盖率闸门：汉化层比源码旧时，源码新增/改写的文案不会命中翻译规则，
