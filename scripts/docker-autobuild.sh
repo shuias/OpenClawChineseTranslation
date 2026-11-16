@@ -32,6 +32,8 @@ PKG_ENC="$(printf '%s' "$PKG" | sed 's#/#%2F#')"
 OUT_DIR="${OPENCLAW_ZH_IMAGE_DIR:-$REPO_ROOT/docker-image}"
 CTX_DIR="$REPO_ROOT/docker-context"
 STATE_FILE="$OUT_DIR/.built-version"
+STATE_BUILT_DATE="$OUT_DIR/.built-date"
+DEPLOY_SCRIPT="$REPO_ROOT/scripts/docker-deploy-compose.sh"
 KEEP_IMAGES="${KEEP_IMAGES:-3}"
 NPM_MIRROR="${NPM_MIRROR:-}"
 APT_MIRROR="${APT_MIRROR:-}"
@@ -188,6 +190,21 @@ sync_openclaw_src() {
   log "步骤2 源码已对齐 $(git -C "$SRC_CLONE" describe --tags)"
 }
 
+# 构建成功后的记账 + 首次立即部署（规则：新镜像构建成功当场就 up -d，
+# 以后由 openclaw-zh-deploy.timer 在次日 06:00 重启部署）
+mark_built_and_deploy() {
+  local version="$1"
+  printf '%s\n' "$version" > "$STATE_FILE"
+  date +%F > "$STATE_BUILT_DATE"
+  if [ "${DEPLOY_ON_BUILD:-1}" != "1" ]; then
+    log "已记录构建版本 $version（DEPLOY_ON_BUILD=0，不自动部署）"
+    return 0
+  fi
+  [ -x "$DEPLOY_SCRIPT" ] || { log "缺可执行部署脚本 $DEPLOY_SCRIPT，跳过部署"; return 0; }
+  log "构建成功，立即部署 docker compose"
+  bash "$DEPLOY_SCRIPT" --first || log "警告：首次部署未完成（详见 $OUT_DIR/deploy.log），次日 06:00 timer 会重试"
+}
+
 build_from_source() {
   local version="$1" tag="$OPENCLAW_TAG"
   log "重新生成 bundled channel config 元数据"
@@ -201,7 +218,7 @@ build_from_source() {
   VERSION="$version" OUT_DIR="$OUT_DIR" \
     bash "$REPO_ROOT/scripts/docker-build-from-source.sh" || return 1
 
-  printf '%s\n' "$version" > "$STATE_FILE"
+  mark_built_and_deploy "$version"
   log "完成（源码模式）：$version"
 }
 
@@ -278,7 +295,7 @@ npm_flow() {
   log "导出镜像到 docker-image/openclaw-zh-$version.tar.gz"
   docker save "openclaw-zh:$version" | gzip > "$OUT_DIR/openclaw-zh-$version.tar.gz"
 
-  printf '%s\n' "$version" > "$STATE_FILE"
+  mark_built_and_deploy "$version"
   prune_old_archives
   log "完成：$version（$(du -h "$OUT_DIR/openclaw-zh-$version.tar.gz" | cut -f1)）"
 }
