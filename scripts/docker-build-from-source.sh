@@ -38,9 +38,14 @@ log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 VERSION="${VERSION:-$(node -p "require('$SRC_DIR/package.json').version" 2>/dev/null || true)}"
 [ -n "$VERSION" ] || { log "无法确定版本号，请用 VERSION= 指定"; exit 1; }
 
-# 汉化校验：源码里应有中文翻译，否则说明 apply 没跑
-if ! grep -rlq '历史会话' "$SRC_DIR/src" --include='*.ts' 2>/dev/null; then
-  log "警告：源码中未检测到汉化文本，镜像将是英文原版（先执行 node cli/index.mjs apply）"
+# 汉化校验：按「含中文的源文件数」判断 apply 是否跑过。
+# 旧写法是 grep 硬编码中文串（'历史会话'），上游一改文案就会误报“镜像是英文原版”，
+# 2026.11.3 已误报（apply 实成功：改 284 文件 / +3242 行）。
+zh_files=$(grep -rlP '[\x{4e00}-\x{9fff}]' "$SRC_DIR/src" --include='*.ts' 2>/dev/null | wc -l)
+if [ "${zh_files:-0}" -lt 50 ]; then
+  log "警告：src/ 下仅 $zh_files 个 .ts 含中文，汉化可能未应用（先执行 node cli/index.mjs apply）"
+else
+  log "汉化校验：src/ 下 $zh_files 个 .ts 含中文"
 fi
 
 log "构建上下文 $CTX_DIR（源码 $VERSION）"

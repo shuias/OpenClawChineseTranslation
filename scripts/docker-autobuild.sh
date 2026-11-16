@@ -188,6 +188,33 @@ sync_openclaw_src() {
   [ "$dirty" -gt 0 ] && log "步骤2 源码工作区有 $dirty 个已改文件（上次汉化残留），checkout 会覆盖"
   git -C "$SRC_CLONE" checkout -f -q "$tag" || { log "步骤2失败：检出 $tag 失败"; return 1; }
   log "步骤2 源码已对齐 $(git -C "$SRC_CLONE" describe --tags)"
+  coverage_gate "$tag"
+}
+
+# 汉化覆盖率闸门：汉化层比源码旧时，源码新增/改写的文案不会命中翻译规则，
+# 结果是部分界面回到英文（功能不受影响）。这里量化覆盖率：
+#   >= MIN_COVERAGE% → 顺势构建，并在日志里报出缺口；
+#   <  MIN_COVERAGE% → 停手，避免出一个几乎没汉化的镜像。
+coverage_gate() {
+  local tag="$1"
+  [ "${COVERAGE_GATE:-1}" = "1" ] || { log "覆盖率闸门已关闭（COVERAGE_GATE=0）"; return 0; }
+  local line ok stale pct
+  line="$(node "$REPO_ROOT/scripts/validate-translations.mjs" --upstream "$SRC_CLONE" 2>/dev/null | grep -E '匹配: ' | tail -1 || true)"
+  if [ -z "$line" ]; then
+    log "覆盖率检查不可用（校验脚本无输出），不阻断构建"
+    return 0
+  fi
+  ok="$(printf '%s' "$line" | grep -oE '匹配: [0-9]+' | grep -oE '[0-9]+')"
+  stale="$(printf '%s' "$line" | grep -oE '失效: [0-9]+' | grep -oE '[0-9]+')"
+  pct="$(awk -v o="${ok:-0}" -v s="${stale:-0}" 'BEGIN{t=o+s; printf (t?o*100/t:0), t}' 2>/dev/null || true)"
+  log "汉化覆盖率：$ok/$(( ${ok:-0} + ${stale:-0} )) = ${pct:-0}%（源码 $tag，汉化层 $ZH_VERSION）"
+  [ "${stale:-0}" -gt 0 ] && log "缺口：$stale 条翻译规则在 $tag 源码里已失效，对应界面会回落英文"
+  awk -v p="${pct:-0}" -v m="${MIN_COVERAGE:-85}" 'BEGIN{exit !(p<m)}' && {
+    log "覆盖率 ${pct}% 低于阈值 ${MIN_COVERAGE:-85}%：汉化层落后源码太多，停止构建（等上游发布对齐的 -zh 标签，或 MIN_COVERAGE=0 强制）"
+    return 1
+  }
+  log "覆盖率达标，继续构建（汉化未完全对齐源码，属预期顺势支持）"
+  return 0
 }
 
 # 构建成功后的记账 + 首次立即部署（规则：新镜像构建成功当场就 up -d，
