@@ -18,6 +18,11 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$REPO_ROOT/docker-compose.yml"
+# 2026-11-23 修复：实际在跑的容器是用 docker-compose.yml + docker-compose.switch.yml
+# 创建的（数据目录 bind 到宿主 ~/.openclaw，并带 host.docker.internal）。
+# 只用主文件 up -d 会把卷换回 named volume openclaw-data（2026-11-05 的旧数据），
+# 等于回滚掉现有配置/凭据/会话。因此存在 switch 文件时必须一起带上。
+COMPOSE_SWITCH_FILE="$REPO_ROOT/docker-compose.switch.yml"
 OUT_DIR="${OPENCLAW_ZH_IMAGE_DIR:-$REPO_ROOT/docker-image}"
 STATE_VERSION="$OUT_DIR/.built-version"
 STATE_BUILT_DATE="$OUT_DIR/.built-date"
@@ -29,8 +34,21 @@ log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG"; }
 
 port_holder() { ss -ltnH "sport = :$PORT" 2>/dev/null | head -1; }
 
+compose_files_args() {
+  local args=(-f "$COMPOSE_FILE")
+  if [ -f "$COMPOSE_SWITCH_FILE" ]; then
+    args+=(-f "$COMPOSE_SWITCH_FILE")
+    log "使用 compose 文件：$(basename "$COMPOSE_FILE") + $(basename "$COMPOSE_SWITCH_FILE")"
+  else
+    log "使用 compose 文件：$(basename "$COMPOSE_FILE")（未发现 switch 覆盖文件）"
+  fi
+  printf '%s\n' "${args[@]}"
+}
+
 compose_up() {
-  ( cd "$REPO_ROOT" && docker compose -f "$COMPOSE_FILE" up -d 2>&1 ) | tail -6 | tee -a "$LOG"
+  local map; map="$(compose_files_args)"
+  local fargs=(); while IFS= read -r line; do fargs+=("$line"); done <<<"$map"
+  ( cd "$REPO_ROOT" && docker compose "${fargs[@]}" up -d 2>&1 ) | tail -6 | tee -a "$LOG"
 }
 
 status() {
