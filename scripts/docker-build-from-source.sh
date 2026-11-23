@@ -21,6 +21,12 @@
 #   BUILD_NETWORK  构建网络（默认 host，便于容器内走宿主机代理）
 #   HTTP_PROXY / HTTPS_PROXY  容器内代理（默认取同名环境变量）
 #   NO_CACHE=1     禁用构建缓存
+#   OPENCLAW_EXTENSIONS  额外打进镜像的内置插件（默认空）
+#        注意：只适用于没有外部运行时依赖的插件。feishu 属于「外部分发插件」，
+#        其依赖（@larksuiteoapi/node-sdk）只会链接到 extensions/feishu/node_modules，
+#        而构建产物 /app/dist 从 /app/node_modules 解析依赖，打包进镜像会注册失败。
+#        feishu 请用运行时安装：openclaw plugins install @openclaw/feishu
+#        （落在 ~/.openclaw/npm/projects，随 bind mount 持久化）
 # ============================================================
 set -euo pipefail
 
@@ -29,6 +35,7 @@ SRC_DIR="$REPO_ROOT/openclaw"
 CTX_DIR="$REPO_ROOT/docker-context-src"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/docker-image}"
 BUILD_NETWORK="${BUILD_NETWORK:-host}"
+OPENCLAW_EXTENSIONS="${OPENCLAW_EXTENSIONS:-}"
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 
@@ -68,6 +75,10 @@ build_args=()
 [ -n "${HTTP_PROXY:-}" ] && build_args+=(--build-arg "HTTP_PROXY=$HTTP_PROXY")
 [ -n "${HTTPS_PROXY:-}" ] && build_args+=(--build-arg "HTTPS_PROXY=$HTTPS_PROXY")
 build_args+=(--build-arg "OPENCLAW_DOCKER_BUILD_VERSION=$VERSION")
+[ -n "$OPENCLAW_EXTENSIONS" ] && {
+  build_args+=(--build-arg "OPENCLAW_EXTENSIONS=$OPENCLAW_EXTENSIONS")
+  log "额外内置插件：$OPENCLAW_EXTENSIONS"
+}
 [ "${NO_CACHE:-0}" = "1" ] && build_args+=(--no-cache)
 
 docker build --pull=false --network="$BUILD_NETWORK" --progress=plain \
