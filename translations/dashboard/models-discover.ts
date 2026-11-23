@@ -2,8 +2,20 @@ import {
   ErrorCodes,
   errorShape,
   type ModelsDiscoverResult,
-  validateModelsDiscoverParams,
+  ModelsDiscoverParamsSchema,
 } from "../../../packages/gateway-protocol/src/index.js";
+import { createProtocolValidator } from "../../../packages/gateway-protocol/src/protocol-validator.js";
+import { Value } from "typebox/value";
+import type { Static } from "typebox";
+
+// v2026.11.5+ 起 gateway-protocol 不再导出 validateModelsDiscoverParams
+// （校验器改由 compiled predicates 生成）。这里按上游 createProtocolValidator
+// 的用法自建，assertValidParams 的错误输出格式保持不变。
+const validateModelsDiscoverParams = createProtocolValidator(
+  ModelsDiscoverParamsSchema,
+  (value): value is Static<typeof ModelsDiscoverParamsSchema> =>
+    Value.Check(ModelsDiscoverParamsSchema, value),
+);
 import { formatForLog } from "../ws-log.js";
 import type { GatewayRequestHandlers } from "./types.js";
 import { assertValidParams } from "./validation.js";
