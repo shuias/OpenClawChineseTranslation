@@ -104,9 +104,17 @@ footer{margin-top:3rem;padding-top:1.25rem;border-top:1px solid var(--rule);font
       </ol>
     </li>
     <li><a href="#s5">5. 插件管理</a></li>
-    <li><a href="#s6">6. Docker 部署与本地镜像</a></li>
+    <li><a href="#s6">6. Docker 部署与本地镜像</a>
+      <ol class="sub">
+        <li><a href="#s6-5">6.5 宿主机作为 Node 设备接入容器网关</a></li>
+      </ol>
+    </li>
     <li><a href="#s7">7. 源码构建与开发环境</a></li>
-    <li><a href="#s8">8. 升级与回滚</a></li>
+    <li><a href="#s8">8. 升级与回滚</a>
+      <ol class="sub">
+        <li><a href="#s8-4">8.4 mise 管理的 CLI 升级</a></li>
+      </ol>
+    </li>
     <li><a href="#s9">9. 常见问题（FAQ）</a></li>
     <li><a href="#s10">10. 安全建议</a></li>
     <li><a href="#s11">附录 A：命令速查表</a></li>
@@ -120,8 +128,8 @@ footer{margin-top:3rem;padding-top:1.25rem;border-top:1px solid var(--rule);font
   <h1>OpenClaw 中文版运维操作手册</h1>
   <p class="sub">OpenClawChineseTranslation —— 安装、部署、运维与故障排查一体化手册</p>
   <p class="meta">
-    <span>适用版本：上游 OpenClaw v2026.10.9（汉化版 2026.10.9 / -zh.x）</span>
-    <span>更新日期：2026-11-06</span>
+    <span>适用版本：上游 OpenClaw v2026.11.x（汉化版 2026.11.6-zh.1）</span>
+    <span>更新日期：2026-11-24</span>
   </p>
 </header>
 
@@ -291,6 +299,39 @@ bash scripts/docker-autobuild.sh</code></pre>
   <pre><code>docker pull 1186258278/openclaw-zh:latest
 docker compose up -d</code></pre>
   <p>本地数据在 volume 映射目录下，升级不会丢失。</p>
+  <h3 id="s6-5">6.5 宿主机作为 Node 设备接入容器网关</h3>
+  <p>本机实践：网关跑在 Docker 容器里，宿主机通过 <code>openclaw-node.service</code> 以 Node 设备身份连回容器网关。两者<b>共享同一份</b> <code>~/.openclaw</code>，所以升级节点版本时要避开容器网关持有的状态锁。</p>
+  <div class="callout warn">
+    <div class="t">为什么不能直接跑 node install</div>
+    容器网关运行时执行 <code>openclaw node install --force</code> 会报
+    <code>cannot verify Gateway ownership from this process</code>。该命令要迁移 daemon runtime pins，需要独占状态目录；宿主机进程与容器不在同一 PID 命名空间，无法确认锁持有者已停止，加 <code>--force</code> 也会被拒绝。
+  </div>
+  <p><b>方案 A：容器不停机，手工更新 unit（推荐）</b></p>
+  <ol class="steps">
+    <li>备份 unit：<code>cp -a ~/.config/systemd/user/openclaw-node.service ~/backups/systemd-user/openclaw-node.service.$(date +%Y%m%d)</code></li>
+    <li>查出新版本的真实入口。mise 会在目录名追加依赖哈希后缀，不能只写版本号：
+      <pre><code>ls -d ~/.local/share/mise/installs/npm-openclaw/&lt;新版本&gt;/node_modules/.mise/openclaw@&lt;新版本&gt;*</code></pre>
+    </li>
+    <li>把 unit 的 <code>ExecStart</code> 指向该目录下的 <code>node_modules/openclaw/dist/index.js</code>。</li>
+    <li><code>systemctl --user daemon-reload &amp;&amp; systemctl --user restart openclaw-node.service</code></li>
+  </ol>
+  <p><b>方案 B：允许短暂停机</b></p>
+  <pre><code>docker stop openclaw
+openclaw node install --host 10.193.1.12 --port 18789 --no-tls --force
+docker start openclaw</code></pre>
+  <p>容器重启后若一直停在 <code>Doctor: maintenance begin</code>，说明旧容器的状态锁未被回收：</p>
+  <pre><code>docker exec openclaw openclaw gateway recover-lock --json
+docker exec openclaw openclaw gateway recover-lock --confirm &lt;fingerprint&gt;</code></pre>
+  <p><b>新版本节点需要两层批准</b>。宿主机 CLI 使用设备令牌，缺少 <code>operator.pairing</code> / <code>operator.admin</code>，审批必须走容器内 CLI：</p>
+  <pre><code>docker exec openclaw openclaw devices list
+docker exec openclaw openclaw devices approve &lt;request-id&gt;
+docker exec openclaw openclaw nodes pending
+docker exec openclaw openclaw nodes approve &lt;request-id&gt;</code></pre>
+  <p>验证节点版本与连接状态：</p>
+  <pre><code>docker exec openclaw openclaw nodes list
+# 期望：节点版本与网关同源，connected: true</code></pre>
+  <p>注意：每次 mise 升级 CLI 后，<code>.mise/openclaw@&lt;版本&gt;_&lt;依赖后缀&gt;</code> 路径都会变化，必须同步更新 <code>ExecStart</code>，否则节点会以 <code>MODULE_NOT_FOUND</code> 循环重启。</p>
+  <p>设备页的版本漂移提示按<b>发布基线</b>比较：<code>2026.11.6</code> 与 <code>2026.11.6-zh.1</code> 视为一致，只有基线不同（如节点 2026.11.4 vs 网关 2026.11.6）才告警。</p>
 </section>
 
 <section id="s7">
@@ -332,14 +373,42 @@ node scripts/run-node.mjs gateway --allow-unconfigured
   <pre><code>openclaw update              # 内置更新（自动更新关闭时使用）
 npm install -g @qingchencloud/openclaw-zh@latest   # 稳定版
 npm install -g @qingchencloud/openclaw-zh@nightly  # 每日同步上游</code></pre>
+  <p>若 CLI 由 mise 管理，<code>openclaw update</code> 不适用，请按 <a href="#s8-4">8.4</a> 用 mise 切换版本。</p>
   <h3>8.2 回滚指定版本</h3>
   <pre><code>npm install -g @qingchencloud/openclaw-zh@2026.10.9</code></pre>
+  <div class="callout warn">
+    <div class="t">数据库 schema 单向升级，不能随便降级</div>
+    新版本启动时会把 <code>~/.openclaw/state/openclaw.sqlite</code> 迁移到更高 schema（例如 22 → 36），旧版本无法打开新库：
+    <code>OpenClaw state database ... uses newer schema version 36; this build supports 22</code>。
+    回滚前先 <code>openclaw backup create</code>，并且只能回到支持该 schema 的版本；旧镜像同样会启动失败。
+  </div>
   <h3>8.3 升级后必做</h3>
   <ol class="steps">
-    <li><code>openclaw gateway restart</code></li>
+    <li><code>openclaw gateway restart</code>；容器部署用 <code>docker restart openclaw</code>，并等待状态变为 <code>healthy</code></li>
     <li><code>openclaw update status</code> 确认版本与渠道</li>
+    <li>宿主机的 Node 服务若用绝对路径启动，同步 <code>ExecStart</code> 并重启（见 <a href="#s6-5">6.5</a>）</li>
     <li>浏览器硬刷新 Control UI（Service Worker 可能缓存旧界面）</li>
   </ol>
+  <h3 id="s8-4">8.4 mise 管理的 CLI 升级</h3>
+  <p>宿主机 CLI 若由 mise 的 npm 后端管理，版本固定在 <code>~/.config/mise/config.toml</code>。此时不要用 <code>openclaw update</code>：它会先打开状态库，若库 schema 比当前 CLI 新，会直接拒绝执行，形成「无法自更新」的死循环。</p>
+  <pre><code># 正确：用 mise 直接切换版本（不触发 OpenClaw 状态初始化）
+mise use -g npm:openclaw@2026.11.6
+
+# 验证
+mise current npm:openclaw
+mise exec -- openclaw --version</code></pre>
+  <div class="callout">
+    <div class="t">已打开的终端仍显示旧版本？</div>
+    <code>mise activate</code> 在 shell 启动时就固定了 PATH，bash 还会缓存命令路径。执行 <code>hash -r</code>；仍不生效则 <code>exec bash -l</code> 或重开终端。
+  </div>
+  <div class="table-wrap">
+    <table>
+      <tr><th>易错写法</th><th>问题</th><th>正确写法</th></tr>
+      <tr><td><code>mise run openclaw --version</code></td><td><code>mise run</code> 执行的是 mise 任务，不是命令</td><td><code>mise exec -- openclaw --version</code></td></tr>
+      <tr><td><code>mise use openclaw --version</code></td><td><code>--version</code> 被当成 mise 自身参数</td><td><code>mise use -g npm:openclaw@&lt;版本&gt;</code></td></tr>
+    </table>
+  </div>
+  <p>升级后记得同步 <code>openclaw-node.service</code> 的 <code>ExecStart</code>（见 <a href="#s6-5">6.5</a>），否则节点仍在跑旧版本。若出现 <code>Temp workspace ancestor ... group/world writable</code> 警告，执行 <code>chmod go-w ~/.cache</code> 即可消除。</p>
 </section>
 
 <section id="s9">
@@ -380,6 +449,14 @@ openclaw pairing approve &lt;CODE&gt;</code></pre>
   <pre><code>npm cache clean --force
 npm config set registry https://registry.npmmirror.com
 npm install -g @qingchencloud/openclaw-zh@latest --force</code></pre>
+
+  <h3>Q9：CLI 报「uses newer schema version / This OpenClaw build cannot open your existing data」？</h3>
+  <p>容器或新版本已把状态库迁移到更高 schema，而当前 <code>openclaw</code> 仍是旧版。用 mise 直接换 CLI 版本，不要跑 <code>openclaw update</code>（见 <a href="#s8-4">8.4</a>）：</p>
+  <pre><code>mise use -g npm:openclaw@&lt;与状态库匹配的版本&gt;
+mise exec -- openclaw --version</code></pre>
+
+  <h3>Q10：<code>openclaw node install</code> 报 gateway ownership / 容器启动卡在 maintenance？</h3>
+  <p>共享状态目录的锁仍被上一个网关进程持有。先按 <a href="#s6-5">6.5</a> 用 <code>gateway recover-lock</code> 检查并显式恢复；确认旧持有者容器已停止后再操作。</p>
 </section>
 
 <section id="s10">
@@ -412,6 +489,12 @@ npm install -g @qingchencloud/openclaw-zh@latest --force</code></pre>
       <tr><td>源码构建镜像</td><td><code>bash scripts/docker-build-from-source.sh</code></td></tr>
       <tr><td>每日自动构建</td><td><code>bash scripts/docker-autobuild.sh</code></td></tr>
       <tr><td>源码启动 gateway</td><td><code>node scripts/run-node.mjs gateway --allow-unconfigured</code></td></tr>
+      <tr><td>mise 升级 CLI</td><td><code>mise use -g npm:openclaw@&lt;版本&gt;</code></td></tr>
+      <tr><td>mise 当前 CLI 版本</td><td><code>mise current npm:openclaw</code> / <code>mise exec -- openclaw --version</code></td></tr>
+      <tr><td>容器重启 / 查看健康</td><td><code>docker restart openclaw</code> / <code>docker ps --filter name=openclaw</code></td></tr>
+      <tr><td>容器内管理 CLI</td><td><code>docker exec openclaw openclaw devices list</code></td></tr>
+      <tr><td>恢复网关状态锁</td><td><code>openclaw gateway recover-lock</code>（或 <code>docker exec openclaw ...</code>）</td></tr>
+      <tr><td>宿主机节点服务重启</td><td><code>systemctl --user restart openclaw-node.service</code></td></tr>
     </table>
   </div>
 </section>
@@ -429,6 +512,9 @@ npm install -g @qingchencloud/openclaw-zh@latest --force</code></pre>
       <tr><td><code>Dockerfile.source</code></td><td>源码构建镜像定义（Node 26、非 root）</td></tr>
       <tr><td><code>docker-compose.yml</code></td><td>默认使用 <code>openclaw-zh:local</code></td></tr>
       <tr><td><code>mise.toml</code> / <code>env.example</code></td><td>本地 Node 版本固定 / 环境变量样例</td></tr>
+      <tr><td><code>~/.config/mise/config.toml</code></td><td>全局工具版本（<code>npm:openclaw</code> 所在）</td></tr>
+      <tr><td><code>~/.config/systemd/user/openclaw-node.service</code></td><td>宿主机 Node 设备服务单元（<code>ExecStart</code> 指向 mise 安装路径）</td></tr>
+      <tr><td><code>~/.openclaw/state/openclaw.sqlite</code></td><td>状态数据库（schema 单向升级，回滚前务必备份）</td></tr>
       <tr><td><code>docs/DOCKER_GUIDE.md</code></td><td>Docker 部署指南（md）</td></tr>
       <tr><td><code>docs/DOCKER_OPS_GUIDE.html</code></td><td>Docker 运维指南（HTML）</td></tr>
     </table>
@@ -442,7 +528,7 @@ npm install -g @qingchencloud/openclaw-zh@latest --force</code></pre>
 </section>
 
 <footer>
-  《OpenClaw中文版运维操作手册》 · 基于 OpenClawChineseTranslation 仓库整理 · 2026-11-06
+  《OpenClaw中文版运维操作手册》 · 基于 OpenClawChineseTranslation 仓库整理 · 2026-11-24
 </footer>
 
 </main>
