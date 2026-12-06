@@ -2,6 +2,7 @@
   "file": "src/commands/doctor-state-integrity.ts",
   "description": "状态完整性检查：技术目录标签保持原值，仅格式化用户可见文案",
   "replacements": {
+    "const STATE_INTEGRITY_CHECK_ID = \"core/doctor/state-integrity\";": "const STATE_INTEGRITY_CHECK_ID = \"core/doctor/state-integrity\";\n\nfunction formatRuntimeDirLabel(label: RuntimeDirLabel): string {\n  return label === \"Sessions dir\" ? \"会话目录\" : label === \"Session store dir\" ? \"会话存储目录\" : \"OAuth 目录\";\n}",
     "note(warnings.join(\"\\n\"), \"State integrity\")": "note(warnings.join(\"\\n\"), \"状态完整性\")",
     "note(changes.join(\"\\n\"), \"Doctor changes\")": "note(changes.join(\"\\n\"), \"诊断更改\")",
     "`- CRITICAL: state directory missing (${displayStateDir}). Sessions, credentials, logs, and config are stored there.`": "`- 严重：状态目录缺失 (${displayStateDir})。会话、凭据、日志和配置都存储在那里。`",
@@ -11,7 +12,6 @@
     "`- Main session transcript missing (${shortenHomePath(transcriptPath)}). History will appear to reset.`": "`- 主会话记录缺失 (${shortenHomePath(transcriptPath)})。历史记录将显示为已重置。`",
     "`- Main session transcript has only ${lineCount} line. Session history may not be appending.`": "`- 主会话记录只有 ${lineCount} 行。会话历史可能没有正常追加。`",
     "`- ${label ?? \"State directory\"} not writable (${displayDir}).`": "`- ${label ? formatRuntimeDirLabel(label) : \"状态目录\"} 不可写（${displayDir}）。`",
-    "function resolveSessionRuntimeDirectories(": "function formatRuntimeDirLabel(label: RuntimeDirLabel): string {\n  return {\n    \"Sessions dir\": \"会话目录\",\n    \"Session store dir\": \"会话存储目录\",\n    \"OAuth dir\": \"OAuth 目录\",\n  }[label];\n}\n\nfunction resolveSessionRuntimeDirectories(",
     "`${issue.label} is missing.`": "`${formatRuntimeDirLabel(issue.label)}缺失。`",
     "`${issue.label} is not writable. ${issue.hint}`": "`${formatRuntimeDirLabel(issue.label)}不可写。${issue.hint}`",
     "`${issue.label} is not writable.`": "`${formatRuntimeDirLabel(issue.label)}不可写。`",
