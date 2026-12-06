@@ -119,14 +119,19 @@ export async function applyCommand(args) {
   // 这两个 generated 文件含有 inline title/description（来自 schema.labels.ts/schema.help.ts），
   // 是 Dashboard 配置页 UI label 的真正来源。apply 翻译后必须重新生成才能让汉化生效。
   if (!dryRun && !verify) {
-    await regenerateSchemaArtifacts(targetDir);
+    await regenerateSchemaArtifacts(targetDir, translations);
   }
 }
 
 /**
  * 重新生成依赖 schema.labels.ts/schema.help.ts 的 generated 文件
  */
-async function regenerateSchemaArtifacts(targetDir) {
+async function regenerateSchemaArtifacts(targetDir, translations = []) {
+  // 若汉化直接改写某个 generated 文件，就不能再重新生成它，否则会把译文覆盖回英文。
+  const patchedFiles = new Set(
+    translations.map((t) => t?.file).filter((f) => typeof f === 'string'),
+  );
+  const regenBundled = !patchedFiles.has('src/config/bundled-channel-config-metadata.generated.ts');
   const generators = [
     {
       script: 'scripts/generate-base-config-schema.ts',
@@ -142,10 +147,11 @@ async function regenerateSchemaArtifacts(targetDir) {
   log.info('🔄 重新生成 schema 派生文件（让汉化的 labels/help 进入 Dashboard）');
 
   // 写一个临时 mjs 调用 module API（避免 tsx 入口判定不触发 main 块的问题）
+  // 上游 2026.11.10+ 把这两个脚本改成「直接运行才写文件」的 CLI，module API 已不存在，
+  // 因此 module API 不可用时回落到 CLI 调用；base 在该版本是运行时计算，无生成文件。
   const runnerPath = path.join(targetDir, '.openclaw-zh-regen-runner.mjs');
   const runnerSource = `
 const base = await import("./scripts/generate-base-config-schema.ts");
-const bundled = await import("./scripts/generate-bundled-channel-config-metadata.ts");
 if (typeof base.writeBaseConfigSchemaModule === "function") {
   const r1 = base.writeBaseConfigSchemaModule();
   console.log("base:" + (r1?.changed ?? "?"));
@@ -153,10 +159,29 @@ if (typeof base.writeBaseConfigSchemaModule === "function") {
   base.checkBaseConfigSchema();
   console.log("base:runtime");
 } else {
-  console.log("base:?");
+  console.log("base:runtime");
 }
-const r2 = await bundled.writeBundledChannelConfigMetadataModule();
-console.log("bundled:" + (r2?.changed ?? "?"));
+const regenBundled = ${regenBundled};
+const bundled = await import("./scripts/generate-bundled-channel-config-metadata.ts");
+if (!regenBundled) {
+  console.log("bundled:patched-directly");
+} else if (typeof bundled.writeBundledChannelConfigMetadataModule === "function") {
+  const r2 = await bundled.writeBundledChannelConfigMetadataModule();
+  console.log("bundled:" + (r2?.changed ?? "?"));
+} else {
+  const fsx = await import("node:fs");
+  const crypto = await import("node:crypto");
+  const target = "src/config/bundled-channel-config-metadata.generated.ts";
+  const hash = () => fsx.existsSync(target) ? crypto.createHash("sha1").update(fsx.readFileSync(target)).digest("hex") : "missing";
+  const before = hash();
+  const { spawnSync } = await import("node:child_process");
+  const r = spawnSync(process.execPath, ["--import", "tsx", "scripts/generate-bundled-channel-config-metadata.ts"], { encoding: "utf-8" });
+  if (r.status !== 0) {
+    console.log("bundled:failed:" + (r.stderr || "").trim().slice(0, 200));
+  } else {
+    console.log("bundled:" + (hash() === before ? "unchanged" : "true"));
+  }
+}
 `;
 
   try {
@@ -185,6 +210,10 @@ console.log("bundled:" + (r2?.changed ?? "?"));
         log.success(`  ${fileLabel} 已更新`);
       } else if (normalizedStatus === 'runtime') {
         log.dim(`  ${fileLabel} 运行时计算，无需生成`);
+      } else if (normalizedStatus === 'patched-directly') {
+        log.dim(`  ${fileLabel} 由汉化条目直接改写，跳过生成`);
+      } else if (normalizedStatus.startsWith('failed:')) {
+        log.warn(`  ${fileLabel} 生成失败: ${normalizedStatus.slice(7)}`);
       } else {
         log.dim(`  ${fileLabel} 无变化`);
       }

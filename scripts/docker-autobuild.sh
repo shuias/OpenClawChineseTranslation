@@ -261,6 +261,17 @@ build_from_source() {
   log "应用汉化补丁"
   ( cd "$REPO_ROOT" && node cli/index.mjs apply ) || { log "汉化应用失败"; return 1; }
 
+  # 版本一致性补丁（节点↔网关按版本本体比较，忽略 -zh.N 后缀）。
+  # 必须打在汉化 apply 之后、构建之前：烘进镜像层，容器重建后不会丢，
+  # 不再依赖容器可写层里的 dist 改动。
+  COHESION_PATCH="${COHESION_PATCH:-$HOME/.openclaw/tools/openclaw-zh-version-cohesion/patch-version-cohesion.mjs}"
+  if [ -f "$COHESION_PATCH" ]; then
+    log "应用版本一致性补丁"
+    node "$COHESION_PATCH" apply "$REPO_ROOT/openclaw" || { log "版本一致性补丁失败"; return 1; }
+  else
+    log "警告：缺少 $COHESION_PATCH，镜像将不带版本一致性补丁"
+  fi
+
   log "源码构建镜像"
   VERSION="$version" OUT_DIR="$OUT_DIR" \
     bash "$REPO_ROOT/scripts/docker-build-from-source.sh" || return 1
