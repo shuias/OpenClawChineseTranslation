@@ -75,6 +75,7 @@ build_args=()
 [ -n "${HTTP_PROXY:-}" ] && build_args+=(--build-arg "HTTP_PROXY=$HTTP_PROXY")
 [ -n "${HTTPS_PROXY:-}" ] && build_args+=(--build-arg "HTTPS_PROXY=$HTTPS_PROXY")
 build_args+=(--build-arg "OPENCLAW_DOCKER_BUILD_VERSION=$VERSION")
+build_args+=(--build-arg "OPENCLAW_TZ=${OPENCLAW_TZ:-Asia/Shanghai}")
 [ -n "$OPENCLAW_EXTENSIONS" ] && {
   build_args+=(--build-arg "OPENCLAW_EXTENSIONS=$OPENCLAW_EXTENSIONS")
   log "额外内置插件：$OPENCLAW_EXTENSIONS"

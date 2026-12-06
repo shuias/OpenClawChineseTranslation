@@ -28,6 +28,17 @@ ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV NODE_ENV=production
 
+# ── 汉化版固定时区（zh fork 决策 2026-12-06）─────────────────────
+# 上游镜像默认 UTC；汉化版把容器默认时区固定为 Asia/Shanghai。
+# 换回去：docker build --build-arg OPENCLAW_TZ=UTC / compose 里 OPENCLAW_TZ=UTC。
+ARG OPENCLAW_TZ=Asia/Shanghai
+ENV TZ=${OPENCLAW_TZ}
+# tzdata 由基础镜像（node:*-slim）自带；缺了就直接构建失败，绝不静默写坏 /etc/localtime。
+RUN if [ ! -f "/usr/share/zoneinfo/${TZ}" ]; then echo "FATAL: tzdata missing for ${TZ}" >&2; exit 1; fi && \
+    ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime && \
+    echo "${TZ}" > /etc/timezone && \
+    date && node -e 'console.log("image TZ=" + process.env.TZ + " | " + new Date().toString())'
+
 # 安装运行时依赖（使用 cache-mount 加速 apt）
 # 这一层变化频率低，会被缓存
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
