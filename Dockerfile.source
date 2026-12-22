@@ -67,7 +67,10 @@ RUN mkdir -p /out/packages /out/examples "/out/${OPENCLAW_BUNDLED_PLUGIN_DIR}" &
 FROM ${OPENCLAW_NODE_BOOKWORM_IMAGE} AS dependency-inputs
 ARG OPENCLAW_BUNDLED_PLUGIN_DIR
 
-RUN npm install -g pnpm@12.15.0
+# 2026-12-23：pnpm@12 的 postinstall 会另下载 ~58MB 原生 ELF，代理抖动会下成
+# 截断文件（file 显示 missing section headers），下游 stage 里 pnpm 秒 segfault
+# （exit 139）还看不出来在哪坏的。装完立即自校验，坏层当场失败便于重建。
+RUN npm install -g pnpm@12.15.0 && pnpm --version >/dev/null
 
 WORKDIR /app
 
