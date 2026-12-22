@@ -46,6 +46,27 @@ SRC_CLONE="$REPO_ROOT/openclaw"
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 
+# 06:00 到 GitHub 的 TLS 通道不稳（12-16 curl 56 GnuTLS recv error、12-17/12-18
+# handshake failed / unexpected disconnect while reading sideband packet），而
+# `fetch --tags --force` 要把上游全部标签和缺失对象一次传完，传输量最大、最容易
+# 中途断，断一次就留一个孤儿 tmp_pack（12-18 已堆到 30 个 30G）。改成：需要的标签
+# 按 refspec 精确 fetch + 最多 GIT_FETCH_RETRIES 次重试（HTTP/1.1，避开 HTTP/2 分帧
+# 在代理链路上被截的问题）。撤销：恢复 docker-autobuild.sh.bak-20261218。
+GIT_FETCH_RETRIES="${GIT_FETCH_RETRIES:-3}"
+git_fetch_retry() {
+  local attempt=1 out
+  while :; do
+    if out="$(git "$@" 2>&1)"; then
+      printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | while IFS= read -r l; do log "$l"; done
+      return 0
+    fi
+    log "git fetch 第 $attempt/$GIT_FETCH_RETRIES 次失败：$(printf '%s' "$out" | tr '\n' ' ' | tail -c 300)"
+    [ "$attempt" -ge "$GIT_FETCH_RETRIES" ] && return 1
+    attempt=$((attempt + 1))
+    sleep $((attempt * 40))
+  done
+}
+
 latest_version() {
   curl -fsSL --connect-timeout 20 "$REGISTRY/-/package/$PKG_ENC/dist-tags" |
     tr ',' '\n' | grep -o "\"$DIST_TAG\":\"[^\"]*\"" | head -1 | cut -d'"' -f4
@@ -129,11 +150,12 @@ sync_zh_repo() {
     return 1
   }
   log "步骤1 拉取汉化上游标签：$ZH_REMOTE"
-  git -C "$REPO_ROOT" fetch --tags --force "$ZH_REMOTE" || { log "步骤1失败：$ZH_REMOTE fetch 失败（网络/代理？）"; return 1; }
+  git_fetch_retry -C "$REPO_ROOT" -c http.version=HTTP/1.1 fetch --tags --force "$ZH_REMOTE" || { log "步骤1失败：$ZH_REMOTE fetch 失败（网络/代理？）"; return 1; }
 
   ZH_TAG="$(latest_zh_tag | grep -E "$ZH_TAG_RE" | sort -uV | tail -1 || true)"
   [ -n "${ZH_TAG:-}" ] || { log "步骤1失败：$ZH_REMOTE 上没有任何符合 $ZH_TAG_RE 的标签"; return 1; }
   ZH_VERSION="${ZH_TAG#v}"
+  log "步骤1 版本本体（一致判断统一用它）：$(base_version "${ZH_TAG#v}")"
   log "步骤1 最新中文版本：$ZH_TAG（上一个：$(latest_zh_tag | grep -E "$ZH_TAG_RE" | sort -uV | tail -2 | head -1 || echo 无)）"
 
   if [ "$DRY_RUN" = "1" ] || [ "$ZH_CHECKOUT" != "1" ]; then
@@ -166,17 +188,58 @@ sync_zh_repo() {
 }
 
 # 步骤2：由中文版本倒推 openclaw 源码标签，并确认它存在。
-openclaw_tag_of() { printf 'v%s' "${1%%-zh*}"; }
+# 版本一致判断统一取「版本本体」：v2026.12.16-zh.1 / 2026.12.16-zh.1 / 2026.12.16
+# 一律归一为 2026.12.16（剥 v 前缀、-zh.N 后缀、+ 构建元数据）。2026-12-20 决定。
+base_version() {
+  local v="${1#v}"
+  v="${v%%-zh*}"
+  printf '%s' "${v%%+*}"
+}
+
+# 源码版本身份 = 版本本体，不带 v 前缀（2026-12-20 决定）：
+#   v2026.12.16-zh.1 / 2026.12.16-zh.1 / 2026.12.16  ⇒  源码版本 2026.12.16
+# 上游 git 标签名历史上带 v 前缀（现查 github.com/openclaw/openclaw：只有
+# refs/tags/v2026.12.16，没有裸 refs/tags/2026.12.16 ⇒ package.json 里 version 才是
+# 2026.12.16），所以先按裸本体找标签，找不到才退回 v+本体，避免把不存在的
+# refspec 喂给 fetch。
+openclaw_tag_of() {
+  local base="$1" cand
+  for cand in "$base" "v$base"; do
+    [ -n "$(git -C "${SRC_CLONE:-.}" ls-remote --tags "$OPENCLAW_REMOTE" "refs/tags/$cand" 2>/dev/null)" ] && { printf '%s\n' "$cand"; return 0; }
+  done
+  return 1
+}
+
+# 本体相同的任意归档都算已构建：openclaw-zh-<base>.tar.gz 或 openclaw-zh-<base>-zh.N.tar.gz
+archive_for() {
+  local base="$1" f
+  for f in "$OUT_DIR/openclaw-zh-$base.tar.gz" "$OUT_DIR"/openclaw-zh-"$base"-zh.*.tar.gz; do
+    [ -f "$f" ] && { printf '%s\n' "$f"; return 0; }
+  done
+  return 1
+}
 
 sync_openclaw_src() {
-  local zhv="$1" tag
-  tag="$(openclaw_tag_of "$zhv")"
-  OPENCLAW_TAG="$tag"
+  local zhv="$1" tag base
   [ -d "$SRC_CLONE/.git" ] || { log "步骤2失败：$SRC_CLONE 不是 git 仓库"; return 1; }
-  log "步骤2 中文版本 $zhv → 对应 openclaw 源码 $tag"
+  base="$(base_version "$zhv")"
+  OPENCLAW_VERSION="$base"
+  tag="$(openclaw_tag_of "$base")" || {
+    log "步骤2失败：$OPENCLAW_REMOTE 上没有源码版本 $base 的标签（该版本含：$(git -C "$SRC_CLONE" ls-remote --tags "$OPENCLAW_REMOTE" "refs/tags/*$base*" 2>/dev/null | awk -F'\t' '{print $2}' | tr '\n' ' ')）"
+    return 1
+  }
+  OPENCLAW_TAG="$tag"
+  log "步骤2 中文版本 $zhv → 对应 openclaw 源码版本 $base（git 标签 $tag）"
   if ! git -C "$SRC_CLONE" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
-    log "步骤2 fetch $OPENCLAW_REMOTE 标签"
-    git -C "$SRC_CLONE" fetch --tags --force "$OPENCLAW_REMOTE" || { log "步骤2失败：fetch 失败"; return 1; }
+    # 只缺这一个标签 ⇒ 按 refspec 精确取，别把上游全部标签/对象重传一遍。
+    # 必须带 --depth=1：$SRC_CLONE 本就是 shallow 仓库，实测非浅取会把「本地落后量」
+    # 整段历史当大 pack 传（12-14 起连败 7 天，全部 curl 56 GnuTLS recv error /
+    # fetch-pack unexpected disconnect），而 --depth=1 单标签实测 209 MB / 35 分钟一次成功。
+    log "步骤2 精确 fetch $OPENCLAW_REMOTE 标签 $tag（浅取 depth=1）"
+    git_fetch_retry -C "$SRC_CLONE" -c http.version=HTTP/1.1 fetch --depth=1 --no-tags --force "$OPENCLAW_REMOTE" "refs/tags/$tag:refs/tags/$tag" || {
+      log "步骤2 精确 fetch 失败，回退到浅取整仓标签 fetch（仍限 depth=1）"
+      git_fetch_retry -C "$SRC_CLONE" -c http.version=HTTP/1.1 fetch --depth=1 --tags --force "$OPENCLAW_REMOTE" || { log "步骤2失败：fetch 失败（$tag 未取到）"; return 1; }
+    }
   fi
   git -C "$SRC_CLONE" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || {
     log "步骤2失败：openclaw 源码里没有标签 $tag（最近可用：$(git -C "$SRC_CLONE" tag --list 'v2026.11*' | sort -uV | tail -4 | tr '\n' ' ')）"
@@ -255,7 +318,12 @@ mark_built_and_deploy() {
 build_from_source() {
   local version="$1" tag="$OPENCLAW_TAG"
   log "重新生成 bundled channel config 元数据"
-  ( cd "$REPO_ROOT/openclaw" && node --import tsx scripts/generate-bundled-channel-config-metadata.ts ) \
+  # 2026-12-23：改用上游自己的跑法（package.json 的 config:channels:gen）。
+  # 裸 `node --import tsx`（npm tsx 包）会把整条 .ts 链按 CJS require 加载，
+  # v2026.12.16 起新增依赖 agentprofiles@0.2.0 是 ESM-only（exports 只有
+  # import 条件），直接 ERR_PACKAGE_PATH_NOT_EXPORTED（12-21/22 连续失败）。
+  # 上游 scripts/tsx.mjs 注册 ESM 加载器，实测可正常生成。
+  ( cd "$REPO_ROOT/openclaw" && node --import ./scripts/tsx.mjs scripts/generate-bundled-channel-config-metadata.ts --write ) \
     || { log "元数据生成失败"; return 1; }
 
   log "应用汉化补丁"
@@ -290,15 +358,16 @@ source_flow() {
 
   mkdir -p "$OUT_DIR" "$CTX_DIR"
   current="$(cat "$STATE_FILE" 2>/dev/null || echo '')"
-  if [ "$current" = "$ZH_VERSION" ] && [ -f "$OUT_DIR/openclaw-zh-$ZH_VERSION.tar.gz" ]; then
-    log "上游无更新（$ZH_VERSION 已构建），跳过"
+  WANT_BASE="$(base_version "$ZH_VERSION")"
+  if [ "$(base_version "$current")" = "$WANT_BASE" ] && archive_for "$WANT_BASE" >/dev/null; then
+    log "上游无更新（版本本体 $WANT_BASE 已构建，state=${current:-无}），跳过"
     return 0
   fi
   if [ "$DRY_RUN" = "1" ]; then
     log "[DRY-RUN] 将构建 openclaw-zh:$ZH_VERSION（源码 $OPENCLAW_TAG，当前已构建=${current:-无}）"
     return 0
   fi
-  log "检测到新版本 ${current:-无} -> $ZH_VERSION，开始源码构建"
+  log "检测到新版本 ${current:-无} -> $ZH_VERSION（本体 $(base_version "${current:-}") -> $WANT_BASE），开始源码构建"
   build_from_source "$ZH_VERSION" || return 1
   prune_old_archives
 }
@@ -313,12 +382,13 @@ npm_flow() {
 
   mkdir -p "$OUT_DIR" "$CTX_DIR"
   current="$(cat "$STATE_FILE" 2>/dev/null || echo '')"
-  if [ "$current" = "$version" ] && [ -f "$OUT_DIR/openclaw-zh-$version.tar.gz" ]; then
-    log "上游无更新（$version 已构建），跳过"
+  WANT_BASE="$(base_version "$version")"
+  if [ "$(base_version "$current")" = "$WANT_BASE" ] && archive_for "$WANT_BASE" >/dev/null; then
+    log "上游无更新（版本本体 $WANT_BASE 已构建，state=${current:-无}），跳过"
     return 0
   fi
 
-  log "检测到新版本 $current -> $version，开始构建"
+  log "检测到新版本 $current -> $version（本体 $(base_version "$current") -> $WANT_BASE），开始构建"
 
   download_tarball "$version" "$CTX_DIR/openclaw-runtime.tgz"
 
