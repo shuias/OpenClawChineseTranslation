@@ -1,0 +1,7 @@
+{
+  "file": "src/cli/capability-cli/video.ts",
+  "description": "v2026.12.17 视频分辨率参数改为提供商自定义提示",
+  "replacements": {
+    "Provider resolution hint, such as 720p or 4K": "提供商分辨率提示，例如 720p 或 4K"
+  }
+}
